@@ -8,8 +8,11 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.cache import TelemetryCache
+from app.core.database import SessionLocal
 from app.models.schemas import AssetSymbol, MarketPriceResponse
 
 
@@ -26,6 +29,8 @@ class MarketQuote:
 
 
 telemetry_cache: TelemetryCache[MarketQuote] = TelemetryCache()
+LAST_KNOWN_QUOTES: dict[str, MarketQuote] = {}
+
 SYMBOLS: tuple[AssetSymbol, ...] = ("BTC", "XAU", "USDTRY", "EURTRY")
 REQUEST_TIMEOUT = 10.0
 REQUEST_HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -62,6 +67,55 @@ def _nonnegative_number(value: Any) -> float:
     return number
 
 
+async def _load_latest_quote_from_db(symbol: str) -> MarketQuote | None:
+    """Tüm canlı API'ler başarısız olursa MySQL market_history tablosundaki en son kaydı döndürür."""
+    try:
+        async with SessionLocal() as session:
+            result = await session.execute(
+                text(
+                    "SELECT * FROM market_history "
+                    "WHERE symbol = :symbol "
+                    "ORDER BY id DESC LIMIT 1"
+                ),
+                {"symbol": symbol.upper()},
+            )
+            row = result.mappings().first()
+            if not row or row.get("price") is None:
+                return None
+
+            price = _positive_number(row["price"])
+            change_raw = row.get("change_24h")
+            high_raw = row.get("high_24h")
+            low_raw = row.get("low_24h")
+            vol_raw = row.get("volume_24h")
+
+            return MarketQuote(
+                price=price,
+                change_24h=_percentage(change_raw) if change_raw is not None else 0.0,
+                high_24h=_positive_number(high_raw) if high_raw else price,
+                low_24h=_positive_number(low_raw) if low_raw else price,
+                volume_24h=_nonnegative_number(vol_raw) if vol_raw is not None else 0.0,
+            )
+    except (SQLAlchemyError, ValueError, TypeError) as exc:
+        logger.warning("Database fallback lookup failed for %s: %s", symbol, exc)
+        return None
+
+
+async def _get_fallback_quote(symbol: str) -> MarketQuote | None:
+    normalized = symbol.strip().upper()
+    if normalized in LAST_KNOWN_QUOTES:
+        logger.info("Using last known in-memory quote for %s", normalized)
+        return LAST_KNOWN_QUOTES[normalized]
+
+    db_quote = await _load_latest_quote_from_db(normalized)
+    if db_quote is not None:
+        logger.info("Using latest database quote for %s (price=%.4f)", normalized, db_quote.price)
+        LAST_KNOWN_QUOTES[normalized] = db_quote
+        return db_quote
+
+    return None
+
+
 async def _get_json(
     client: httpx.AsyncClient,
     url: str,
@@ -75,48 +129,13 @@ async def _get_json(
     return payload
 
 
-async def _fetch_bitcoin_quote(client: httpx.AsyncClient) -> MarketQuote:
-    try:
-        return await _fetch_binance_quote(client, "BTCUSDT")
-    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-        logger.warning("Binance BTC quote unavailable: %s", exc)
-        try:
-            payload = await _get_json(
-                client,
-                "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
-                {"vs_currency": "usd", "days": "1"},
-            )
-            prices = payload["prices"]
-            volumes = payload["total_volumes"]
-            if not isinstance(prices, list) or not prices:
-                raise ValueError("CoinGecko fiyat geçmişi boş")
-            price_values = [_positive_number(item[1]) for item in prices]
-            price = price_values[-1]
-            first_price = price_values[0]
-            volume = (
-                _nonnegative_number(volumes[-1][1])
-                if isinstance(volumes, list) and volumes
-                else 0.0
-            )
-            return MarketQuote(
-                price=price,
-                change_24h=_percentage((price / first_price - 1) * 100),
-                high_24h=max(price_values),
-                low_24h=min(price_values),
-                volume_24h=volume,
-            )
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            logger.warning("CoinGecko BTC fallback unavailable: %s", exc)
-            raise MarketDataUnavailable("BTC fiyatı alınamadı") from exc
-
-
 async def _fetch_binance_quote(
     client: httpx.AsyncClient,
     market_symbol: str,
 ) -> MarketQuote:
     payload = await _get_json(
         client,
-        "https://api.binance.com/api/v3/ticker/24hr",
+        "https://data-api.binance.vision/api/v3/ticker/24hr",
         {"symbol": market_symbol},
     )
     return MarketQuote(
@@ -137,6 +156,52 @@ async def _try_binance_quote(
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         logger.warning("Binance %s quote unavailable: %s", market_symbol, exc)
         return None
+
+
+async def _fetch_bitcoin_quote(client: httpx.AsyncClient) -> MarketQuote:
+    try:
+        return await _fetch_binance_quote(client, "BTCUSDT")
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("Binance BTC quote unavailable: %s", exc)
+
+    try:
+        return await _fetch_yahoo_quote(client, "BTC-USD")
+    except MarketDataUnavailable as exc:
+        logger.warning("Yahoo BTC fallback unavailable: %s", exc)
+
+    try:
+        payload = await _get_json(
+            client,
+            "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
+            {"vs_currency": "usd", "days": "1"},
+        )
+        prices = payload["prices"]
+        volumes = payload["total_volumes"]
+        if not isinstance(prices, list) or not prices:
+            raise ValueError("CoinGecko fiyat geçmişi boş")
+        price_values = [_positive_number(item[1]) for item in prices]
+        price = price_values[-1]
+        first_price = price_values[0]
+        volume = (
+            _nonnegative_number(volumes[-1][1])
+            if isinstance(volumes, list) and volumes
+            else 0.0
+        )
+        return MarketQuote(
+            price=price,
+            change_24h=_percentage((price / first_price - 1) * 100),
+            high_24h=max(price_values),
+            low_24h=min(price_values),
+            volume_24h=volume,
+        )
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("CoinGecko BTC fallback unavailable: %s", exc)
+
+    fallback = await _get_fallback_quote("BTC")
+    if fallback is not None:
+        return fallback
+
+    raise MarketDataUnavailable("BTC fiyatı alınamadı")
 
 
 async def _fetch_exchange_rate_quote(
@@ -224,9 +289,11 @@ async def _fetch_yahoo_quote(
         meta = result["meta"]
         quote_data = result.get("indicators", {}).get("quote", [{}])[0]
         closes = quote_data.get("close", [])
-        valid_closes = [
-            value for value in closes if value is not None
-        ] if isinstance(closes, list) else []
+        valid_closes = (
+            [value for value in closes if value is not None]
+            if isinstance(closes, list)
+            else []
+        )
         current_value = meta.get("regularMarketPrice")
         if current_value is None and valid_closes:
             current_value = valid_closes[-1]
@@ -282,13 +349,21 @@ async def _fetch_currency_quotes(
         _try_binance_quote(client, "EURUSDT"),
     )
 
+    # 1. USDTRY
     if usdt_try is None:
         try:
             usdt_try = await _fetch_exchange_rate_quote(client, "USD", "TRY")
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            logger.error("USDTRY providers unavailable: %s", exc)
-            raise MarketDataUnavailable("USDTRY fiyatı alınamadı") from exc
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            try:
+                usdt_try = await _fetch_yahoo_quote(client, "USDTRY=X")
+            except MarketDataUnavailable:
+                usdt_try = await _get_fallback_quote("USDTRY")
 
+    if usdt_try is None:
+        raise MarketDataUnavailable("USDTRY fiyatı alınamadı")
+
+    # 2. EURTRY
+    eur_try_quote: MarketQuote | None = None
     if eur_usdt is not None:
         eur_try_quote = MarketQuote(
             price=_positive_number(eur_usdt.price * usdt_try.price),
@@ -308,27 +383,32 @@ async def _fetch_currency_quotes(
         )
     else:
         try:
-            eur_try_quote = await _fetch_exchange_rate_quote(
-                client,
-                "EUR",
-                "TRY",
-            )
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            logger.error("EURTRY providers unavailable: %s", exc)
-            raise MarketDataUnavailable("EURTRY fiyatı alınamadı") from exc
+            eur_try_quote = await _fetch_exchange_rate_quote(client, "EUR", "TRY")
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            try:
+                eur_try_quote = await _fetch_yahoo_quote(client, "EURTRY=X")
+            except MarketDataUnavailable:
+                eur_try_quote = await _get_fallback_quote("EURTRY")
 
-    if paxg_usdt is not None:
-        xau_quote = paxg_usdt
-    else:
+    if eur_try_quote is None:
+        raise MarketDataUnavailable("EURTRY fiyatı alınamadı")
+
+    # 3. XAU (Altın)
+    xau_quote: MarketQuote | None = paxg_usdt
+    if xau_quote is None:
         try:
             xau_quote = await _fetch_gold_exchange_rate_quote(client)
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            logger.warning("Exchange-rate XAU fallback unavailable: %s", exc)
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
             try:
-                xau_quote = await _fetch_coingecko_gold_quote(client)
-            except (httpx.HTTPError, KeyError, TypeError, ValueError) as fallback_exc:
-                logger.error("All XAU providers unavailable: %s", fallback_exc)
-                raise MarketDataUnavailable("XAU fiyatı alınamadı") from fallback_exc
+                xau_quote = await _fetch_yahoo_quote(client, "XAUUSD=X")
+            except MarketDataUnavailable:
+                try:
+                    xau_quote = await _fetch_coingecko_gold_quote(client)
+                except (httpx.HTTPError, KeyError, TypeError, ValueError):
+                    xau_quote = await _get_fallback_quote("XAU")
+
+    if xau_quote is None:
+        raise MarketDataUnavailable("XAU fiyatı alınamadı")
 
     return {
         "XAU": xau_quote,
@@ -368,11 +448,12 @@ async def get_live_prices() -> list[MarketPriceResponse]:
         network_latency_ms = (perf_counter() - started_at) * 1000
         quotes = {"BTC": bitcoin_quote, **currency_quotes}
         for symbol in misses:
-            quote = quotes[symbol]
-            if quote.price <= 0:
+            quote_item = quotes[symbol]
+            if quote_item.price <= 0:
                 raise MarketDataUnavailable(f"{symbol} fiyatı alınamadı")
-            telemetry_cache.set(symbol, quote)
-            cached[symbol] = quote
+            telemetry_cache.set(symbol, quote_item)
+            LAST_KNOWN_QUOTES[symbol] = quote_item
+            cached[symbol] = quote_item
 
     return [
         MarketPriceResponse(
@@ -407,20 +488,20 @@ async def fetch_symbol_price(symbol: str) -> MarketQuote:
         return cached.value
 
     yahoo_symbol = YAHOO_SYMBOLS.get(normalized_symbol, normalized_symbol)
+    quote_data: MarketQuote | None = None
     try:
         async with httpx.AsyncClient(
             timeout=REQUEST_TIMEOUT,
             headers=REQUEST_HEADERS,
         ) as client:
             quote_data = await _fetch_yahoo_quote(client, yahoo_symbol)
-    except httpx.HTTPError as exc:
-        logger.warning("Could not create Yahoo Finance request: %s", exc)
-        raise MarketDataUnavailable(
-            f"{normalized_symbol} fiyatı alınamadı"
-        ) from exc
+    except (httpx.HTTPError, MarketDataUnavailable) as exc:
+        logger.warning("Live quote unavailable for %s, checking fallback: %s", normalized_symbol, exc)
+        quote_data = await _get_fallback_quote(normalized_symbol)
 
-    if quote_data.price <= 0:
+    if quote_data is None or quote_data.price <= 0:
         raise MarketDataUnavailable(f"{normalized_symbol} fiyatı alınamadı")
 
     telemetry_cache.set(normalized_symbol, quote_data)
+    LAST_KNOWN_QUOTES[normalized_symbol] = quote_data
     return quote_data

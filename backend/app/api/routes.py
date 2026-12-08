@@ -12,15 +12,15 @@ from uuid import uuid4
 import httpx
 from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 from bs4.exceptions import FeatureNotFound
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from fastapi import Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from app.core.database import get_db
+from app.agents.sentinel_graph import sentinel_app
+from app.core.database import SessionLocal, get_db
 from app.models.db_models import Alert, MarketHistory, TriggerLog
 from app.models.schemas import (
     AlertCreate,
@@ -36,7 +36,6 @@ from app.models.schemas import (
     RAGUploadResponse,
     TriggerLogResponse,
 )
-from app.agents.sentinel_graph import sentinel_app
 from app.services.llm_service import analyze_market_event
 from app.services.market_service import get_live_prices, telemetry_cache
 from app.services.rag_service import ingest_strategy, semantic_search
@@ -65,10 +64,10 @@ async def _fallback_market_news(symbol: AssetSymbol) -> dict[str, str]:
     result = await scrape_market_news(symbol)
 
     def clean(value: str) -> str:
-        text = BeautifulSoup(value, "html.parser").get_text(" ", strip=True)
-        text = re.sub(r"https?://\S+|www\.\S+", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\bNFE/5\.0\b", "", text, flags=re.IGNORECASE)
-        return " ".join(text.split())
+        cleaned = BeautifulSoup(value, "html.parser").get_text(" ", strip=True)
+        cleaned = re.sub(r"https?://\S+|www\.\S+", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bNFE/5\.0\b", "", cleaned, flags=re.IGNORECASE)
+        return " ".join(cleaned.split())
 
     source = result.get("source", "fallback")
     return {
@@ -90,10 +89,9 @@ class AlertTestNowRequest(BaseModel):
 class _MailFailureCapture(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         failures = _mail_failure_context.get()
-        marker = "Alert email delivery failed for "
         message = record.getMessage()
         if failures is not None and record.name == "app.services.notify_service":
-            if message.startswith(marker):
+            if "failed for " in message:
                 _, separator, detail = message.partition(": ")
                 if separator and detail:
                     failures.append(detail)
@@ -143,18 +141,14 @@ async def read_market_news(
 
         title_element = item.find("title")
         date_element = item.find(["pubDate", "pubdate"])
-        title = (
-            BeautifulSoup(
-                title_element.get_text(" ", strip=True) if title_element else "",
-                "html.parser",
-            ).get_text(" ", strip=True)
-        )
-        published_at = (
-            BeautifulSoup(
-                date_element.get_text(" ", strip=True) if date_element else "",
-                "html.parser",
-            ).get_text(" ", strip=True)
-        )
+        title = BeautifulSoup(
+            title_element.get_text(" ", strip=True) if title_element else "",
+            "html.parser",
+        ).get_text(" ", strip=True)
+        published_at = BeautifulSoup(
+            date_element.get_text(" ", strip=True) if date_element else "",
+            "html.parser",
+        ).get_text(" ", strip=True)
         if not title or not published_at:
             return await _fallback_market_news(symbol)
         return {
@@ -231,7 +225,7 @@ async def test_alert_now(request: AlertTestNowRequest) -> dict[str, Any]:
         detail = (
             mail_failures[-1]
             if mail_failures
-            else "SMTP gönderimi başarısız; SMTP ayarlarını kontrol edin."
+            else "Mail gönderimi başarısız; e-posta ayarlarını kontrol edin."
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -372,7 +366,7 @@ async def upload_rag_document(request: Request) -> RAGUploadResponse:
                 detail="Dosya boyutu 1 MB sınırını aşıyor",
             )
         try:
-            text = content.decode("utf-8-sig")
+            decoded_text = content.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -385,7 +379,7 @@ async def upload_rag_document(request: Request) -> RAGUploadResponse:
             if isinstance(supplied_title, str) and supplied_title.strip()
             else Path(uploaded_file.filename or "strategy").stem
         )
-        document = _validate_rag_upload({"title": title, "content": text})
+        document = _validate_rag_upload({"title": title, "content": decoded_text})
     else:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -486,15 +480,26 @@ async def read_telemetry(
         "daily_records": daily_records or 0,
         "cache": telemetry_cache.stats(),
     }
-from sqlalchemy import text
-from app.core.database import SessionLocal
 
-@router.get("/db/inspect", tags=["Database"])
-async def inspect_cloud_database():
+
+@router.get("/api/db/inspect", tags=["Database"])
+async def inspect_cloud_database() -> dict[str, Any]:
     async with SessionLocal() as session:
-        alerts = (await session.execute(text("SELECT * FROM alerts ORDER BY id DESC LIMIT 10"))).mappings().all()
-        logs = (await session.execute(text("SELECT * FROM trigger_logs ORDER BY id DESC LIMIT 10"))).mappings().all()
-        history = (await session.execute(text("SELECT * FROM market_history ORDER BY id DESC LIMIT 10"))).mappings().all()
+        alerts = (
+            await session.execute(
+                text("SELECT * FROM alerts ORDER BY id DESC LIMIT 10")
+            )
+        ).mappings().all()
+        logs = (
+            await session.execute(
+                text("SELECT * FROM trigger_logs ORDER BY id DESC LIMIT 10")
+            )
+        ).mappings().all()
+        history = (
+            await session.execute(
+                text("SELECT * FROM market_history ORDER BY id DESC LIMIT 10")
+            )
+        ).mappings().all()
     return {
         "database": "Aiven Cloud MySQL (defaultdb)",
         "alerts_count": len(alerts),

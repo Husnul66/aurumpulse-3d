@@ -2,6 +2,7 @@
 
 **AurumPulse 3D**; canlı kripto para, altın ve döviz piyasalarını gerçek zamanlı olarak 3 boyutlu (WebGL / Three.js) bir sahnede görselleştiren, belirlenen fiyat eşikleri aşıldığında **LangGraph + Google Gemini AI + RAG** mimarisiyle piyasa analizi üreten, **Playwright** ile o anki 3D sahnenin ekran görüntüsünü yakalayıp kullanıcıya e-posta olarak gönderen tam kapsamlı (Full-Stack) bir bulut uygulamasıdır.
 
+veritabani linki: https://aurumpulse-3d.onrender.com/api/db/inspect
 ---
 
 ## Temel Özellikler

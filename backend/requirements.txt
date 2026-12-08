@@ -17,3 +17,5 @@ numpy
 python-multipart
 langgraph
 playwright
+aiomysql
+cryptography

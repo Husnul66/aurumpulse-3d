@@ -486,3 +486,19 @@ async def read_telemetry(
         "daily_records": daily_records or 0,
         "cache": telemetry_cache.stats(),
     }
+from sqlalchemy import text
+from app.core.database import SessionLocal
+
+@router.get("/db/inspect", tags=["Database"])
+async def inspect_cloud_database():
+    async with SessionLocal() as session:
+        alerts = (await session.execute(text("SELECT * FROM alerts ORDER BY id DESC LIMIT 10"))).mappings().all()
+        logs = (await session.execute(text("SELECT * FROM trigger_logs ORDER BY id DESC LIMIT 10"))).mappings().all()
+        history = (await session.execute(text("SELECT * FROM market_history ORDER BY id DESC LIMIT 10"))).mappings().all()
+    return {
+        "database": "Aiven Cloud MySQL (defaultdb)",
+        "alerts_count": len(alerts),
+        "alerts": [dict(r) for r in alerts],
+        "trigger_logs": [dict(r) for r in logs],
+        "market_history": [dict(r) for r in history],
+    }

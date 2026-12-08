@@ -1,3 +1,5 @@
+from html import escape
+from fastapi.responses import HTMLResponse, JSONResponse
 import logging
 import re
 import warnings
@@ -482,28 +484,314 @@ async def read_telemetry(
     }
 
 
-@router.get("/api/db/inspect", tags=["Database"])
-async def inspect_cloud_database() -> dict[str, Any]:
+@router.get("/api/db/inspect", tags=["Database"], response_model=None)
+async def inspect_cloud_database(
+    format: str = Query(default="html"),
+) -> HTMLResponse | JSONResponse:
+    tables_data: dict[str, dict[str, Any]] = {}
+
     async with SessionLocal() as session:
-        alerts = (
-            await session.execute(
-                text("SELECT * FROM alerts ORDER BY id DESC LIMIT 10")
+        for table_name in ("market_history", "alerts", "trigger_logs"):
+            cols_res = await session.execute(text(f"SHOW COLUMNS FROM {table_name}"))
+            columns = [
+                {
+                    "name": col["Field"],
+                    "type": str(col["Type"]).upper(),
+                    "key": col["Key"],
+                }
+                for col in cols_res.mappings().all()
+            ]
+            total_count = (
+                await session.execute(text(f"SELECT COUNT(*) FROM {table_name}"))
+            ).scalar() or 0
+            rows_res = await session.execute(
+                text(f"SELECT * FROM {table_name} ORDER BY id DESC LIMIT 25")
             )
-        ).mappings().all()
-        logs = (
-            await session.execute(
-                text("SELECT * FROM trigger_logs ORDER BY id DESC LIMIT 10")
+            rows = [dict(r) for r in rows_res.mappings().all()]
+            tables_data[table_name] = {
+                "columns": columns,
+                "total_count": total_count,
+                "rows": rows,
+            }
+
+    if format.lower() == "json":
+        return JSONResponse(
+            {
+                "database": "Aiven Cloud MySQL 8.4 (defaultdb)",
+                "tables": tables_data,
+            }
+        )
+
+    tabs_html: list[str] = []
+    panels_html: list[str] = []
+
+    for idx, (table_name, info) in enumerate(tables_data.items()):
+        active_cls = "active" if idx == 0 else ""
+        display_style = "block" if idx == 0 else "none"
+        tabs_html.append(
+            f'<button class="tab-btn {active_cls}" '
+            f'onclick="showTable(\'{table_name}\', this)">'
+            f'<span>{table_name}</span>'
+            f'<span class="badge">{info["total_count"]} kayıt</span>'
+            f"</button>"
+        )
+
+        th_cells = "".join(
+            f'<th><div class="col-name">{escape(c["name"])}'
+            f'{" <span class=\'pk-tag\'>PK</span>" if c["key"] == "PRI" else ""}'
+            f'</div><div class="col-type">{escape(c["type"])}</div></th>'
+            for c in info["columns"]
+        )
+
+        if info["rows"]:
+            body_rows = []
+            for row in info["rows"]:
+                tds = []
+                for c in info["columns"]:
+                    val = row.get(c["name"])
+                    cell_text = "NULL" if val is None else str(val)
+                    null_cls = ' class="null-val"' if val is None else ""
+                    tds.append(f"<td{null_cls}>{escape(cell_text)}</td>")
+                body_rows.append(f"<tr>{''.join(tds)}</tr>")
+            tbody_html = "".join(body_rows)
+        else:
+            col_span = max(len(info["columns"]), 1)
+            tbody_html = (
+                f'<tr><td colspan="{col_span}" class="empty-row">'
+                "Bu tabloda henüz kayıt bulunmuyor. Arayüzden alarm ekleyerek veya test çalıştırarak kayıt oluşturabilirsiniz."
+                "</td></tr>"
             )
-        ).mappings().all()
-        history = (
-            await session.execute(
-                text("SELECT * FROM market_history ORDER BY id DESC LIMIT 10")
-            )
-        ).mappings().all()
-    return {
-        "database": "Aiven Cloud MySQL (defaultdb)",
-        "alerts_count": len(alerts),
-        "alerts": [dict(r) for r in alerts],
-        "trigger_logs": [dict(r) for r in logs],
-        "market_history": [dict(r) for r in history],
-    }
+
+        panels_html.append(
+            f"""
+            <div id="panel-{table_name}" class="table-panel" style="display:{display_style}">
+              <div class="sql-bar">
+                <span class="sql-label">SQL SORGUSU</span>
+                <code>SELECT * FROM {table_name} ORDER BY id DESC LIMIT 25;</code>
+                <span class="row-summary">Toplam: <strong>{info["total_count"]}</strong> satır</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr>{th_cells}</tr></thead>
+                  <tbody>{tbody_html}</tbody>
+                </table>
+              </div>
+            </div>
+            """
+        )
+
+    html_page = f"""<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AurumPulse 3D · Aiven Cloud MySQL Veritabanı Gezgini</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+    }}
+    .topbar {{
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 18px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 3px solid #d97706;
+    }}
+    .title-group h1 {{
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }}
+    .title-group p {{
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: #94a3b8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }}
+    .status-group {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }}
+    .status-pill {{
+      background: #064e3b;
+      color: #6ee7b7;
+      border: 1px solid #059669;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }}
+    .refresh-btn {{
+      background: #d97706;
+      color: #ffffff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .refresh-btn:hover {{ background: #b45309; }}
+    .container {{
+      max-width: 1280px;
+      margin: 24px auto;
+      padding: 0 20px;
+    }}
+    .tabs {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+    }}
+    .tab-btn {{
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      color: #334155;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .tab-btn.active {{
+      background: #0f172a;
+      color: #ffffff;
+      border-color: #0f172a;
+    }}
+    .badge {{
+      background: #e2e8f0;
+      color: #0f172a;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+    }}
+    .tab-btn.active .badge {{
+      background: #d97706;
+      color: #ffffff;
+    }}
+    .table-panel {{
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
+    }}
+    .sql-bar {{
+      background: #f1f5f9;
+      padding: 12px 18px;
+      border-bottom: 1px solid #e2e8f0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+    }}
+    .sql-label {{
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 700;
+    }}
+    .sql-bar code {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #0f172a;
+      font-weight: 600;
+    }}
+    .row-summary {{
+      margin-left: auto;
+      color: #475569;
+    }}
+    .table-wrap {{
+      overflow-x: auto;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }}
+    th {{
+      background: #f8fafc;
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 2px solid #cbd5e1;
+      white-space: nowrap;
+    }}
+    .col-name {{
+      font-weight: 700;
+      color: #0f172a;
+    }}
+    .col-type {{
+      font-size: 11px;
+      font-weight: 500;
+      color: #64748b;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin-top: 2px;
+    }}
+    .pk-tag {{
+      background: #fef3c7;
+      color: #92400e;
+      border: 1px solid #f59e0b;
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      margin-left: 4px;
+    }}
+    td {{
+      padding: 10px 14px;
+      border-bottom: 1px solid #e2e8f0;
+      color: #1e293b;
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }}
+    tr:hover td {{ background: #f8fafc; }}
+    .null-val {{ color: #94a3b8; font-style: italic; }}
+    .empty-row {{
+      text-align: center;
+      padding: 32px;
+      color: #64748b;
+    }}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-group">
+      <h1>AURUMPULSE 3D · Bulut İlişkisel Veritabanı Yönetimi</h1>
+      <p>Host: mysql-6149f72-aurumpulse-db.h.aivencloud.com:16943 · DB: defaultdb · SSL/TLS Aktif</p>
+    </div>
+    <div class="status-group">
+      <span class="status-pill">● Aiven MySQL 8.4 Bağlı</span>
+      <button class="refresh-btn" onclick="location.reload()">Tabloları Yenile</button>
+    </div>
+  </div>
+  <div class="container">
+    <div class="tabs">{''.join(tabs_html)}</div>
+    {''.join(panels_html)}
+  </div>
+  <script>
+    function showTable(name, btn) {{
+      document.querySelectorAll('.table-panel').forEach(p => p.style.display = 'none');
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('panel-' + name).style.display = 'block';
+      btn.classList.add('active');
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html_page)

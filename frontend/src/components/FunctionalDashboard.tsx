@@ -33,7 +33,6 @@ type Analysis = {
   risk_level: "LOW" | "MEDIUM" | "HIGH";
   action_recommendation: string;
 };
-
 const standardSymbols = ["BTC", "XAU", "USDTRY", "EURTRY"];
 
 function formatPrice(value: number, symbol: string): string {

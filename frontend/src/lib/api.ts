@@ -1,4 +1,8 @@
-export const API_BASE_URL = "http://localhost:8000/api";
+const apiOrigin = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000")
+  .replace(/\/+$/, "");
+export const API_BASE_URL = apiOrigin.endsWith("/api")
+  ? apiOrigin
+  : `${apiOrigin}/api`;
 
 export type MarketPrice = {
   symbol: string;

@@ -29,7 +29,6 @@ import BitcoinModel from "./models/BitcoinModel";
 import CurrencyOrbitModel from "./models/CurrencyOrbitModel";
 import GoldBarModel from "./models/GoldBarModel";
 import SentinelCoreModel from "./models/SentinelCoreModel";
-
 interface ShowcaseHUDProps {
   activeTab: number;
   setActiveTab: (index: number) => void;

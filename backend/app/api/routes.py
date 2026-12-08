@@ -530,18 +530,20 @@ async def inspect_cloud_database(
         display_style = "block" if idx == 0 else "none"
         tabs_html.append(
             f'<button class="tab-btn {active_cls}" '
-            f'onclick="showTable(\'{table_name}\', this)">'
-            f'<span>{table_name}</span>'
+            f"onclick=\"showTable('{table_name}', this)\">"
+            f"<span>{table_name}</span>"
             f'<span class="badge">{info["total_count"]} kayıt</span>'
             f"</button>"
         )
 
-        th_cells = "".join(
-            f'<th><div class="col-name">{escape(c["name"])}'
-            f'{" <span class=\'pk-tag\'>PK</span>" if c["key"] == "PRI" else ""}'
-            f'</div><div class="col-type">{escape(c["type"])}</div></th>'
-            for c in info["columns"]
-        )
+        th_parts: list[str] = []
+        for c in info["columns"]:
+            pk_badge = ' <span class="pk-tag">PK</span>' if c["key"] == "PRI" else ""
+            th_parts.append(
+                f'<th><div class="col-name">{escape(c["name"])}{pk_badge}'
+                f'</div><div class="col-type">{escape(c["type"])}</div></th>'
+            )
+        th_cells = "".join(th_parts)
 
         if info["rows"]:
             body_rows = []

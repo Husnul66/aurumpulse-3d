@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import logging
+import os
 import smtplib
 import sys
 from email.header import Header
@@ -10,6 +12,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import urlencode
 
+import httpx
 from playwright.sync_api import sync_playwright
 
 from app.core.config import settings
@@ -74,6 +77,48 @@ async def capture_3d_snapshot(
     )
 
 
+def _send_via_webhook(
+    webhook_url: str,
+    to_email: str,
+    symbol: str,
+    html_body: str,
+    screenshot_path: str | None,
+    has_valid_screenshot: bool,
+) -> bool:
+    screenshot_b64: str | None = None
+    if has_valid_screenshot and screenshot_path:
+        try:
+            screenshot_b64 = base64.b64encode(
+                Path(screenshot_path).read_bytes()
+            ).decode("ascii")
+        except OSError as exc:
+            logger.warning("Could not encode screenshot for webhook: %s", exc)
+
+    try:
+        resp = httpx.post(
+            webhook_url,
+            json={
+                "to": to_email,
+                "subject": f"AurumPulse 3D: {symbol} Fiyat Uyarısı",
+                "html": html_body,
+                "screenshot_base64": screenshot_b64,
+            },
+            follow_redirects=True,
+            timeout=25.0,
+        )
+        resp.raise_for_status()
+        body_text = resp.text.strip()
+        if body_text.startswith("<!DOCTYPE") or "<html" in body_text.lower():
+            raise RuntimeError(
+                "Google Apps Script yetkilendirme hatası döndürdü; dağıtım izinlerini 'Herkes (Anyone)' olarak kontrol edin."
+            )
+        logger.info("Alert email delivered via HTTPS webhook to %s", to_email)
+        return True
+    except Exception as exc:
+        logger.error("Alert email delivery failed for %s: %s", symbol, exc)
+        return False
+
+
 def _send_email_sync(
     to_email: str,
     symbol: str,
@@ -84,17 +129,6 @@ def _send_email_sync(
     analysis: MarketAnalysisJSON,
     screenshot_path: str | None,
 ) -> bool:
-    smtp_user = (settings.smtp_user or "").strip()
-    smtp_pass = (settings.smtp_pass or "").replace(" ", "").strip()
-
-    if not smtp_user or not smtp_pass:
-        logger.info(
-            "Alert email simulation for %s at %.8g (SMTP credentials missing)",
-            symbol,
-            current_price,
-        )
-        return True
-
     has_valid_screenshot = bool(
         screenshot_path and Path(screenshot_path).is_file()
     )
@@ -138,6 +172,31 @@ def _send_email_sync(
     </div>
   </body>
 </html>"""
+
+    webhook_url = (
+        getattr(settings, "email_webhook_url", None)
+        or os.getenv("EMAIL_WEBHOOK_URL", "")
+    ).strip()
+    if webhook_url:
+        return _send_via_webhook(
+            webhook_url=webhook_url,
+            to_email=to_email,
+            symbol=symbol,
+            html_body=html_body,
+            screenshot_path=screenshot_path,
+            has_valid_screenshot=has_valid_screenshot,
+        )
+
+    smtp_user = (settings.smtp_user or "").strip()
+    smtp_pass = (settings.smtp_pass or "").replace(" ", "").strip()
+
+    if not smtp_user or not smtp_pass:
+        logger.info(
+            "Alert email simulation for %s at %.8g (SMTP credentials missing)",
+            symbol,
+            current_price,
+        )
+        return True
 
     message = MIMEMultipart("related")
     message["Subject"] = Header(f"AurumPulse 3D: {symbol} Fiyat Uyarısı", "utf-8")
@@ -206,7 +265,7 @@ def _send_email_sync(
             return True
         except (OSError, smtplib.SMTPException) as ssl_exc:
             logger.exception(
-                "Alert email delivery completely failed for %s: %s",
+                "Alert email delivery failed for %s: %s",
                 symbol,
                 ssl_exc,
             )

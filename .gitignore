@@ -1,0 +1,18 @@
+# Ortam değişkenleri ve gizli anahtarlar
+.env
+**/.env
+*.db
+backend/screenshots/
+backend/vector_store.json
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.pytest_cache/
+
+# Next.js / Node
+node_modules/
+frontend/.next/
+frontend/out/
